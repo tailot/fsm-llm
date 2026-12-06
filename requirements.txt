@@ -1,0 +1,4 @@
+# Dipendenze di runtime del prototipo Step 1.
+# Ambiente testato: Python 3.14.5 + torch 2.14.1+cu130 (Windows/CUDA).
+# CUDA è opzionale: senza GPU il codice esegue su CPU (verificato).
+torch>=2.4

@@ -1,0 +1,23 @@
+# CI: test unitari + smoke di training su CPU (senza GPU).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Installa torch (CPU) e pytest
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install pytest
+      - name: Test unitari
+        run: python -m pytest tests -v
+      - name: Smoke training (1 epoca)
+        run: python -m fsm_llm.train --epochs 1 --train-n 256 --val-n 128 --batch 64 --out smoke_ci.pt
