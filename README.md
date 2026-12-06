@@ -46,11 +46,15 @@ richiederà scale-up (Step 2+) con distillazione.
 - Schedule di fase: `[PARSE, DECOMPOSE] + [VERIFY]*(T*-1) + [SYNTHESIZE]`, lunghezza
   `T*+2 ≤ K_TRAIN = 8`; target di confidenza = 1 dagli ultimi `T*-1` passi in poi.
 
-Vocabolario a livello di carattere (~30 token); BPE è rimandato alla spec originale.
+Vocabolario a livello di carattere (31 token: simboli di formule ed espressioni, cifre,
+marcatori di dominio, token speciali); BPE è rimandato alla spec originale. Un test di
+regressione (`tests/test_vocab.py`) verifica che ogni carattere dei dati generati sia coperto.
 
 ## Come eseguire
 
 ```powershell
+pip install -r requirements.txt          # torch (CPU o CUDA); oppure: pip install -e .
+
 # training completo (GPU, ~11 min su RTX con CUDA)
 python run_step1.py                      # = train (20 epoch, 12k esempi) + evaluate
 
@@ -60,6 +64,9 @@ python -m fsm_llm.evaluate --ckpt checkpoints/step1.pt --ks 1 2 4 8 16
 
 # previsioni di esempio
 python demo_predictions.py --n 6
+
+# test unitari (invarianti dati e vocabolario, quantizzazione, smoke del modello)
+python -m pytest tests -v
 ```
 
 I dataset sintetici sono cache-ati in `data/` (il nome include n e seed); per rigenerare
@@ -123,6 +130,23 @@ Ottimizzatore (Adam + CosineAnnealingLR), device (rilevato automaticamente: CUDA
 disponibile), vocabolario (character-level fisso in `vocab.py`), schema di quantizzazione
 (finta, simmetrica per-esempio, in `state.py`).
 
+## Qualità e riproducibilità
+
+- **Test automatici** (`tests/`, pytest): invarianti del generatore dati
+  (`T_star + 2 ≤ K_TRAIN`, lunghezza delle schedule, target di confidenza), copertura
+  del vocabolario su tutti i caratteri generati, proprietà della quantizzazione finta
+  (STE a gradiente identità, griglia a 256 livelli, rango) e della proiezione di
+  coerenza (clamp 0.75–1.25), smoke forward/backward/generate del modello.
+- **CI** (`.github/workflows/ci.yml`): test unitari + smoke di training (1 epoca) su
+  CPU a ogni push.
+- **Dipendenze e package**: `requirements.txt` dichiara le dipendenze di runtime
+  (ambiente testato: Python 3.14 + torch 2.14; CUDA opzionale, fallback CPU verificato);
+  `pyproject.toml` rende il pacchetto installabile (`pip install -e .`).
+- **Versionamento**: repo git; `data/` e `checkpoints/` sono esclusi (`.gitignore`)
+  perché rigenerabili con `run_step1.py`.
+- **Varianza da seed**: i risultati sono riportati su 3 seed (1234, 42, 2024) come
+  media ± deviazione; per ogni seed il test usa un set distinto (seed + 2).
+
 ## Risultati (test n=3000, seed distinto dal train)
 
 | K (budget passi) | Accuratezza | Logica | Aritmetica | T medio | halt rate | routing |
@@ -169,6 +193,10 @@ fsm_llm/
   model.py    encoder, router+adapter LoRA, transition core, FSM-LLM, ACT
   train.py    loop di training (Adam + cosine, grad clip, best-val ckpt)
   evaluate.py sweep su K, metriche per dominio, routing, ACT
+tests/        test unitari (pytest): dati, vocabolario, quantizzazione, smoke modello
 run_step1.py  train + evaluate in un colpo
 demo_predictions.py  esempi di previsione
+pyproject.toml  metadati del pacchetto (installabile con pip install -e .)
+requirements.txt  dipendenze di runtime
+.github/workflows/ci.yml  CI: test + smoke di training su CPU
 ```
