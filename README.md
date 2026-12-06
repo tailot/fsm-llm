@@ -204,10 +204,35 @@ solo (halt 100%), quindi il budget 8 è già capiente.
 Questi numeri sono il baseline del prototipo: la spec li supera con la distillazione
 dallo Step 2 (teacher più grande → loss su stato/fasi/ponderazione) e con lo scale-up.
 
+### Distillazione ridotta (Binario 2): risultato negativo
+
+Per validare la premessa della roadmap prima dello scale-up (SPEC §5 Fase B) siamo
+passati dallo studente FSM a un teacher Transformer seq2seq vanilla (~5M parametri,
+val CE **0.605**) con loss `L_composita + β·KL(teacher || studente)`, β=1.0, seed
+1234 (stessi dati e stesso test del baseline):
+
+| Modello | Acc K=8 | Logica | Aritmetica |
+|---|---|---|---|
+| Baseline (seed 1234) | 0.411 | 0.659 | 0.163 |
+| + distillazione (β=1.0) | 0.354 | 0.569 | 0.139 |
+
+Il termine KL è convergito (12.1 → 0.04: lo studente ha replicato esattamente la
+distribuzione del teacher), ma l'accuratezza non migliora. Diagnosi: il teacher
+non era migliore dello studente (val CE 0.605 contro 0.566), quindi non c'era
+conoscenza "scura" da trasferire — e il fix del vocabolario (`7816ccc`) aveva già
+chiuso gran parte del gap sull'aritmetica che motivava la distillazione. Lezione:
+la distillazione paga quando il teacher è sostanzialmente migliore o meglio
+calibrato, o su task in cui il modello compatto è davvero limitato dai parametri;
+da riprovare con teacher più forte, temperatura T>1 o task più duri. Codice:
+`fsm_llm/teacher.py`, `fsm_llm/distill.py`; risultati:
+`checkpoints/step2_kd_results.json`.
+
 ## Prossimi passi (roadmap della spec)
 
-1. **Step 2 — Distillazione**: teacher Transformer, loss `L_state`, `L_KL`, `L_ponder`;
-   il prototype qui non ha ancora teacher, quindi quelle loss sono rimandate.
+1. **Step 2 — Distillazione**: teacher e `L_KL` sono implementati (`fsm_llm/distill.py`);
+   la validazione ridotta (Binario 2) ha dato esito negativo con teacher alla pari
+   (vedi sopra). Da riprovare con teacher più forte, temperatura T>1 o task più duri;
+   `L_state` e `L_ponder` restano rimandate.
 2. Scale-up a ~7.5M parametri, BPE, quantizzazione vera (QAT) al posto della fake.
 3. Task più duri (aritmetica con portamento, logica con quantificatori) e valutate
    l'early-exit vs. accuracy su curva K.
