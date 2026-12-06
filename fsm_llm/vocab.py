@@ -2,14 +2,14 @@
 
 La specifica completa (SPEC §2.1) prevede un BPE da 4096-8192 token; per il
 prototipo simbolico dello Step 1 si usa un vocabolario di caratteri minimo
-(~29 token), sufficiente per logica proposizionale e aritmetica modulare.
+(~31 token), sufficiente per logica proposizionale e aritmetica modulare.
 """
 
 SPECIALS = ["<PAD>", "<BOS>", "<EOS>", "<UNK>"]
 PAD_ID = 0
 EOS_ID = 2
 DOMAIN_MARKERS = ["L", "A"]  # logica, aritmetica
-_BASE = list("pqr&|~>()=%+ *") + [str(d) for d in range(10)]
+_BASE = list("pqr&|~>()=%+- *") + [str(d) for d in range(10)]
 
 VOCAB = SPECIALS + DOMAIN_MARKERS + _BASE
 
