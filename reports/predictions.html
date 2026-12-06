@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="it"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FSM-LLM — report previsioni</title>
+<style>
+body { font-family: 'Segoe UI', system-ui, sans-serif; margin: 0; background: #0f1117; color: #e6e6e6; }
+header { padding: 28px 36px; background: #161a23; border-bottom: 1px solid #2a2f3a; }
+h1 { margin: 0 0 6px; font-size: 22px; }
+h2 { font-size: 17px; margin: 28px 0 10px; color: #9ecbff; }
+.meta { color: #9aa4b2; font-size: 13px; }
+main { padding: 8px 36px 40px; max-width: 1100px; margin: 0 auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; margin-bottom: 8px; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #262b36; }
+th { color: #9aa4b2; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+td.mono, th.mono { font-family: Consolas, monospace; }
+.ok { color: #7ee787; font-weight: 600; }
+.err { color: #ff7b72; font-weight: 600; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 10px; background: #21262d; font-size: 12px; color: #9ecbff; }
+footer { padding: 18px 36px; color: #6b7280; font-size: 12px; border-top: 1px solid #2a2f3a; }
+</style></head>
+<body>
+<header>
+<h1>FSM-LLM — report previsioni</h1>
+<div class="meta">
+checkpoint <code>step2.pt</code> ·
+scala <span class="badge">step2</span> ·
+tokenizer <span class="badge">bpe</span> ·
+7,956,747 parametri · K=8 · seed demo 99 ·
+generato il 2026-12-06 19:29
+</div>
+</header>
+<main>
+<p>Accuratezza complessiva sul campione demo: <strong>18/32 (0.56)</strong>.
+Ogni riga mostra un esempio generato, la risposta attesa e quella predetta dal modello;
+«T usato» è il budget di passi del loop FSM, «Halt» indica se il modello si è fermato
+da solo (confidenza &gt; τ) prima del budget, «Router ok» se l'adapter di dominio
+selezionato corrisponde a quello corretto.</p>
+<h2>logica <span class='badge'>8/8 corrette</span></h2><table><thead><tr><th>Input</th><th>Atteso</th><th>Predizione</th><th>Esito</th><th>T usato</th><th>Halt</th><th>Router ok</th></tr></thead><tbody><tr><td class='mono'>p p=0 q=0 r=0</td><td class='mono'>0</td><td class='mono'>0</td><td class='ok'>OK</td><td>2</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>r p=0 q=1 r=0</td><td class='mono'>0</td><td class='mono'>0</td><td class='ok'>OK</td><td>2</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>q p=0 q=1 r=0</td><td class='mono'>1</td><td class='mono'>1</td><td class='ok'>OK</td><td>2</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>(q&amp;q) p=0 q=0 r=1</td><td class='mono'>0</td><td class='mono'>0</td><td class='ok'>OK</td><td>3</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>~(p|r) p=1 q=1 r=1</td><td class='mono'>0</td><td class='mono'>0</td><td class='ok'>OK</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((r&gt;q)&gt;p) p=0 q=1 r=0</td><td class='mono'>0</td><td class='mono'>0</td><td class='ok'>OK</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>(q|(r|p)) p=0 q=0 r=1</td><td class='mono'>1</td><td class='mono'>1</td><td class='ok'>OK</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>~q p=0 q=0 r=0</td><td class='mono'>1</td><td class='mono'>1</td><td class='ok'>OK</td><td>3</td><td>sì</td><td>sì</td></tr></tbody></table><h2>logica_profonda <span class='badge'>8/8 corrette</span></h2><table><thead><tr><th>Input</th><th>Atteso</th><th>Predizione</th><th>Esito</th><th>T usato</th><th>Halt</th><th>Router ok</th></tr></thead><tbody><tr><td class='mono'>(r&gt;r) p=1 q=0 r=1</td><td class='mono'>1</td><td class='mono'>1</td><td class='ok'>OK</td><td>3</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>(~p&gt;r) p=0 q=1 r=0</td><td class='mono'>0</td><td class='mono'>0</td><td class='ok'>OK</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>(q&amp;(p&amp;r)) p=0 q=1 r=0</td><td class='mono'>0</td><td class='mono'>0</td><td class='ok'>OK</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>(q|(p&gt;p)) p=0 q=1 r=1</td><td class='mono'>1</td><td class='mono'>1</td><td class='ok'>OK</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((p&gt;r)|((q|p)&gt;(q&gt;p))) p=0 q=1 r=1</td><td class='mono'>1</td><td class='mono'>1</td><td class='ok'>OK</td><td>6</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((r&gt;r)|p) p=1 q=1 r=0</td><td class='mono'>1</td><td class='mono'>1</td><td class='ok'>OK</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>q p=0 q=1 r=0</td><td class='mono'>1</td><td class='mono'>1</td><td class='ok'>OK</td><td>2</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>r p=1 q=0 r=0</td><td class='mono'>0</td><td class='mono'>0</td><td class='ok'>OK</td><td>2</td><td>sì</td><td>sì</td></tr></tbody></table><h2>aritmetica <span class='badge'>2/8 corrette</span></h2><table><thead><tr><th>Input</th><th>Atteso</th><th>Predizione</th><th>Esito</th><th>T usato</th><th>Halt</th><th>Router ok</th></tr></thead><tbody><tr><td class='mono'>(((((27 - 47) * 49) + 87) * 27) - 19) % 13</td><td class='mono'>1</td><td class='mono'>8</td><td class='err'>ERR</td><td>7</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((4 + 14) - 2) % 13</td><td class='mono'>10</td><td class='mono'>5</td><td class='err'>ERR</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>(18 + 37) % 3</td><td class='mono'>1</td><td class='mono'>1</td><td class='ok'>OK</td><td>3</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((39 * 83) * 28) % 11</td><td class='mono'>7</td><td class='mono'>5</td><td class='err'>ERR</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((((44 * 84) * 51) + 0) + 14) % 5</td><td class='mono'>0</td><td class='mono'>1</td><td class='err'>ERR</td><td>6</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((((42 * 16) - 16) - 57) * 88) % 7</td><td class='mono'>0</td><td class='mono'>0</td><td class='ok'>OK</td><td>6</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>(((((35 - 81) + 1) + 74) * 40) + 52) % 13</td><td class='mono'>11</td><td class='mono'>5</td><td class='err'>ERR</td><td>7</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((89 * 45) + 83) % 13</td><td class='mono'>6</td><td class='mono'>5</td><td class='err'>ERR</td><td>4</td><td>sì</td><td>sì</td></tr></tbody></table><h2>aritmetica_portata <span class='badge'>0/8 corrette</span></h2><table><thead><tr><th>Input</th><th>Atteso</th><th>Predizione</th><th>Esito</th><th>T usato</th><th>Halt</th><th>Router ok</th></tr></thead><tbody><tr><td class='mono'>(833 + 490)</td><td class='mono'>1323</td><td class='mono'>1451</td><td class='err'>ERR</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((183 - 171) + 156)</td><td class='mono'>168</td><td class='mono'>502</td><td class='err'>ERR</td><td>5</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>(519 + 956)</td><td class='mono'>1475</td><td class='mono'>1552</td><td class='err'>ERR</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((208 - 65) + 402)</td><td class='mono'>545</td><td class='mono'>553</td><td class='err'>ERR</td><td>5</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((788 + 533) - 430)</td><td class='mono'>891</td><td class='mono'>202</td><td class='err'>ERR</td><td>5</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>(468 - 116)</td><td class='mono'>352</td><td class='mono'>55</td><td class='err'>ERR</td><td>4</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>((137 + 360) + 578)</td><td class='mono'>1075</td><td class='mono'>805</td><td class='err'>ERR</td><td>5</td><td>sì</td><td>sì</td></tr><tr><td class='mono'>(842 + 854)</td><td class='mono'>1696</td><td class='mono'>1522</td><td class='err'>ERR</td><td>4</td><td>sì</td><td>sì</td></tr></tbody></table>
+</main>
+<footer>FSM-LLM — prototipo simbolico (roadmap SPEC). Report generato con <code>report_predictions.py</code>.</footer>
+</body></html>

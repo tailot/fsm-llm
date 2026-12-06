@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fsm-llm"
-version = "0.1.0"
-description = "Micro-LLM a macchina a stati finiti multipasso — prototipo Step 1: logica proposizionale e aritmetica modulare"
+version = "0.2.0"
+description = "Micro-LLM a macchina a stati finiti multipasso — prototipo Step 1-2: logica, aritmetica modulare, BPE, QAT e distillazione"
 readme = "README.md"
 # Testato su Python 3.14; la soglia inferiore è conservativa.
 requires-python = ">=3.11"
