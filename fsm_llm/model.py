@@ -229,7 +229,13 @@ class FSMLLM(nn.Module):
 
     # ------------------------------------------------------------------ training step
 
-    def forward_train(self, batch: dict):
+    def forward_train(self, batch: dict, return_logits: bool = False):
+        """Loss composita (SPEC §5.B semplificata): CE output + CE fase + BCE confidenza.
+
+        Con ``return_logits=True`` restituisce anche i logits del decoder
+        (usati dalla distillazione per L_KL); la firma resta compatibile con i
+        chiamanti esistenti quando il flag è omesso.
+        """
         e, memory, dom_logits = self.encode(batch["enc"], batch["mask"])
         weights, _ = self.topk_weights(dom_logits)
         k = batch["phase_tgt"].size(1)
@@ -248,6 +254,8 @@ class FSMLLM(nn.Module):
 
         loss = ce_out + 1.0 * phase_ce + 0.5 * conf_bce
         comps = {"ce": ce_out.item(), "phase": phase_ce.item(), "conf": conf_bce.item()}
+        if return_logits:
+            return loss, comps, logits
         return loss, comps
 
     # ------------------------------------------------------------------ inferenza
