@@ -14,5 +14,7 @@ if __name__ == "__main__":
     argv = sys.argv[1:]
     if argv and argv[0] == "--":
         argv = argv[1:]
-    train_main(argv)
+    # Lo Step 1 usa lo scale piccolo e il vocabolario a caratteri (i default di
+    # train.py sono invece quelli dello Step 2: step2 + bpe + qat).
+    train_main(["--scale", "piccolo", "--tokenizer", "caratteri", *argv])
     eval_main([])

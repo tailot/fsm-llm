@@ -14,11 +14,13 @@
 
 ## Convenzioni rapide
 
-- I dataset sintetici sono cache-ati in `data/{nome}_n{n}_s{seed}.json`; per rigenerarli
-  cancellare i file (il nome include n e seed, quindi cache diverse non si scambiano).
+- I dataset sintetici sono cache-ati in `data/{nome}_v{versione}_n{n}_s{seed}.json`; la
+  versione (`DATA_VERSION` in `fsm_llm/data.py`) cambia quando cambia il generatore, così
+  le cache vecchie non vengono ricaricate per errore. Per rigenerarli cancellare i file.
 - Le costanti di architettura stanno in testa a `fsm_llm/model.py`; i parametri di
   generazione dei dati in `fsm_llm/data.py`; la quantizzazione finta in `fsm_llm/state.py`.
 - L'elenco completo dei parametri configurabili (flag CLI e costanti) è nella sezione
   **Configurazione** del `README.md`.
-- Pipeline di riferimento: `python run_step1.py` (training + valutazione); i risultati
-  consolidati sono in `checkpoints/step1_results.json` e nel `README.md`.
+- Pipeline di riferimento: `python run_step1.py` (Step 1: training piccolo/caratteri +
+  valutazione) e `python run_step2.py` (Step 2: BPE + scale-up + QAT + distillazione +
+  export INT8); i risultati consolidati sono in `checkpoints/*_results.json` e nel `README.md`.

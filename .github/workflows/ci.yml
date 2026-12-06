@@ -19,5 +19,5 @@ jobs:
           pip install pytest
       - name: Test unitari
         run: python -m pytest tests -v
-      - name: Smoke training (1 epoca)
-        run: python -m fsm_llm.train --epochs 1 --train-n 256 --val-n 128 --batch 64 --out smoke_ci.pt
+      - name: Smoke training (1 epoca, scale piccolo + QAT)
+        run: python -m fsm_llm.train --epochs 1 --train-n 256 --val-n 128 --batch 64 --scale piccolo --qat --out smoke_ci.pt

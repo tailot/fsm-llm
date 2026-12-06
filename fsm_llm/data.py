@@ -1,10 +1,25 @@
-"""Dataset sintetico per il prototipo Step 1: logica proposizionale e aritmetica modulare.
+"""Dataset sintetico per la pipeline FSM-LLM (SPEC §1, §4): quattro domini.
+
+Versione v2 (Step 2): ai due domini dello Step 1 si aggiungono due varianti
+difficili, pensate per stressare il modello compatto dove conta il numero di
+parametri (e così dare senso alla distillazione):
+
+  * ``logica_profonda``    — formule proposizionali con annidamento più profondo
+                             (budget nodi 2..6, profondità fino a 5);
+  * ``aritmetica_portata`` — aritmetica multi-cifra con riporto/prestito (esatta,
+                             senza modulo): il modello deve propagare i riporti
+                             cifra per cifra, cosa che ~1M di parametri non fanno.
+
+La cache dei dataset è versionata (``DATA_VERSION``): i file v1 e v2 coesistono
+in ``data/`` senza confondersi (i v1 corrispondono ai risultati storici del
+README e non sono più rigenerati né ricaricati).
 
 Ogni esempio contiene:
-  * ``input``  : stringa da valutare (formula + assegnazione, oppure espressione modulare)
-  * ``answer`` : output atteso (valore di verità, oppure resto in decimale)
+  * ``input``  : stringa da valutare (formula + assegnazione, espressione modulare,
+                 oppure espressione multi-cifra con riporto)
+  * ``answer`` : output atteso (valore di verità, resto, oppure risultato esatto)
   * ``T_star`` : numero nominale di passi di calcolo (operazioni nell'espressione)
-  * ``domain`` : 0 = logica, 1 = aritmetica
+  * ``domain`` : 0 = logica, 1 = logica profonda, 2 = aritmetica, 3 = aritmetica con riporto
 
 La schedule canonica delle fasi (SPEC §4) è derivata da ``T_star``:
     [PARSE, DECOMPOSE, VERIFY * (T_star - 1), SYNTHESIZE]
@@ -18,12 +33,24 @@ import random
 
 import torch
 
-DOMAINS = ("logica", "aritmetica")
+from .vocab import DOMAIN_MARKERS
+
+DATA_VERSION = "v2"
+
+DOMAINS = ("logica", "logica_profonda", "aritmetica", "aritmetica_portata")
 
 # Indici di fase (SPEC §2.1)
 PH_PARSE, PH_DECOMPOSE, PH_HYPOTHESIZE, PH_VERIFY, PH_SYNTHESIZE, PH_HALT = range(6)
 
-K_TRAIN = 8  # budget di passi interni usato in training (max S = T_star + 2 <= 7)
+K_TRAIN = 8  # budget di passi interni usato in training (max S = T_star + 2 <= 8)
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(_ROOT, "data")
+
+
+def cache_path(name: str, n: int, seed: int) -> str:
+    """Percorso canonico (versionato) della cache per (nome, n, seed)."""
+    return os.path.join(DATA_DIR, f"{name}_{DATA_VERSION}_n{n}_s{seed}.json")
 
 
 # ---------------------------------------------------------------- logica
@@ -85,6 +112,16 @@ def _gen_logic(rng: random.Random) -> dict:
     return {"domain": 0, "input": inp, "answer": str(value), "T_star": _n(tree)}
 
 
+def _gen_logic_deep(rng: random.Random) -> dict:
+    """Logica profonda: annidamenti più ampi (T_star <= 6, quindi S <= K_TRAIN = 8)."""
+    tree = _logic_tree(rng, budget=rng.randint(2, 6), depth=rng.randint(2, 5))
+    assign = {v: rng.randint(0, 1) for v in "pqr"}
+    formula = _render_logic(tree)
+    value = _eval_logic(tree, assign)
+    inp = formula + " " + " ".join(f"{v}={assign[v]}" for v in "pqr")
+    return {"domain": 1, "input": inp, "answer": str(value), "T_star": _n(tree)}
+
+
 # ---------------------------------------------------------------- aritmetica
 
 def _gen_arith(rng: random.Random, max_ops: int = 5) -> dict:
@@ -105,18 +142,46 @@ def _gen_arith(rng: random.Random, max_ops: int = 5) -> dict:
             value = (value * nums[i + 1]) % m
 
     inp = expr + " % " + str(m)
-    return {"domain": 1, "input": inp, "answer": str(value), "T_star": n_ops}
+    return {"domain": 2, "input": inp, "answer": str(value), "T_star": n_ops}
+
+
+def _gen_arith_carry(rng: random.Random) -> dict:
+    """Aritmetica con riporto: somma/differenza multi-cifra esatta (senza modulo).
+
+    I risultati intermedi restano non negativi; T_star = n_ops + 1 perché ogni
+    operazione multi-cifra richiede una catena di riporti/prestiti da verificare.
+    """
+    n_ops = rng.randint(1, 2)
+    value = rng.randint(100, 999)
+    terms = [value]
+    ops: list[str] = []
+    for _ in range(n_ops):
+        op = rng.choice("+-")
+        if op == "-" and value < 20:
+            op = "+"  # evita risultati negativi o troppo corti
+        t = rng.randint(10, 999) if op == "+" else rng.randint(10, value)
+        value = value + t if op == "+" else value - t
+        ops.append(op)
+        terms.append(t)
+
+    expr = str(terms[0])
+    for i, op in enumerate(ops):
+        expr = "(" + expr + " " + op + " " + str(terms[i + 1]) + ")"
+    return {"domain": 3, "input": expr, "answer": str(value), "T_star": n_ops + 1}
+
+
+_GENERATORS = {0: _gen_logic, 1: _gen_logic_deep, 2: _gen_arith, 3: _gen_arith_carry}
 
 
 # ---------------------------------------------------------------- dataset
 
 def make_example(rng: random.Random, domain: int) -> dict:
-    return _gen_logic(rng) if domain == 0 else _gen_arith(rng)
+    return _GENERATORS[domain](rng)
 
 
 def generate_dataset(n: int, seed: int) -> list[dict]:
     rng = random.Random(seed)
-    return [make_example(rng, i % 2) for i in range(n)]  # domini bilanciati
+    return [make_example(rng, i % len(DOMAINS)) for i in range(n)]  # domini bilanciati
 
 
 def load_or_generate(n: int, seed: int, path: str) -> list[dict]:
@@ -148,7 +213,7 @@ def collate(examples: list[dict], vocab, k: int = K_TRAIN) -> dict:
     # Codifica input: <BOS> <marcatore dominio> caratteri <EOS>
     enc_seqs = []
     for ex in examples:
-        marker = vocab.tok2id["L" if ex["domain"] == 0 else "A"]
+        marker = vocab.tok2id[DOMAIN_MARKERS[ex["domain"]]]
         enc_seqs.append([vocab.bos, marker] + vocab.encode(ex["input"]) + [vocab.eos])
 
     length_enc = torch.tensor([len(s) for s in enc_seqs])
@@ -170,7 +235,7 @@ def collate(examples: list[dict], vocab, k: int = K_TRAIN) -> dict:
     s_len = torch.tensor([len(phase_schedule(ex["T_star"])) for ex in examples])
     phase_tgt = torch.full((batch, k), PH_HALT, dtype=torch.long)
     for b, ex in enumerate(examples):
-        # Tronca per k: in training non può accadere (max S = 7 <= K_TRAIN = 8);
+        # Tronca per k: in training non può accadere (max S = 8 <= K_TRAIN = 8);
         # in inferenza i target di stato non sono usati (collate k=1).
         sched = phase_schedule(ex["T_star"])[:k]
         phase_tgt[b, : len(sched)] = torch.tensor(sched)

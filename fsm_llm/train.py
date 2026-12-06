@@ -1,9 +1,15 @@
-"""Training dello Step 1 (SPEC §7): nucleo theta, adapter phi_d e decodificatore g_psi.
+"""Training FSM-LLM (SPEC §7): nucleo theta, adapter di dominio phi_d, decodificatore g_psi.
 
-Loss composita semplificata (SPEC §5.B): CE sull'output + CE sulla schedule delle
-fasi + BCE sulla confidenza (halt). L_beta (stati vs teacher) e L_KL richiedono le
-tracce del teacher e arrivano con lo Step 2 (distillazione); L_ponder è proxy-diffatta
-e viene misurata a valutazione (tasso di early exit).
+Loss composita (SPEC §5.B): CE sull'output + CE sulla schedule delle fasi + BCE
+sulla confidenza (halt) + CE sul router (supervisione diretta di R_domain, senza
+la quale il routing non si addestrava — vedi README). L_state e L_KL (tracce del
+teacher) e L_ponder si aggiungono in fase di distillazione (``fsm_llm.distill``).
+
+Opzioni Step 2:
+  * ``--scale step2``   — modello da ~7.3M parametri (target SPEC §3.1);
+  * ``--tokenizer bpe`` — vocabolario BPE da 256 token (``fsm_llm.bpe``);
+  * ``--qat``           — quantization-aware training: pesi Linear con
+                          fake-quant INT8 e Straight-Through Estimator.
 """
 
 from __future__ import annotations
@@ -15,22 +21,31 @@ import time
 
 import torch
 
-from .data import K_TRAIN, collate, load_or_generate
-from .model import FSMLLM
+from .bpe import BPETokenizer
+from .data import K_TRAIN, cache_path, collate, load_or_generate
+from .model import SCALES, FSMLLM, get_config
+from .qat import apply_qat_
 from .vocab import Vocab
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(_ROOT, "data")
 CKPT_DIR = os.path.join(_ROOT, "checkpoints")
+BPE_PATH = os.path.join(_ROOT, "assets", "bpe256.json")
 
 
-def _cache_path(name: str, n: int, seed: int) -> str:
-    return os.path.join(DATA_DIR, f"{name}_n{n}_s{seed}.json")
+def build_tokenizer(args):
+    """Costruisce il vocabolario: caratteri (default) oppure BPE da file."""
+    if args.tokenizer == "bpe":
+        if not os.path.exists(args.bpe_path):
+            raise SystemExit(
+                f"file BPE non trovato: {args.bpe_path} — crearlo con: python -m fsm_llm.bpe"
+            )
+        return BPETokenizer.load(args.bpe_path)
+    return Vocab()
 
 
 def build_datasets(args):
-    train = load_or_generate(args.train_n, args.seed, _cache_path("train", args.train_n, args.seed))
-    val = load_or_generate(args.val_n, args.seed + 1, _cache_path("val", args.val_n, args.seed + 1))
+    train = load_or_generate(args.train_n, args.seed, cache_path("train", args.train_n, args.seed))
+    val = load_or_generate(args.val_n, args.seed + 1, cache_path("val", args.val_n, args.seed + 1))
     return train, val
 
 
@@ -52,7 +67,7 @@ def evaluate_loss(model, data, vocab, args, device) -> float:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="FSM-LLM — training Step 1")
+    ap = argparse.ArgumentParser(description="FSM-LLM — training (Step 1/2)")
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-4)
@@ -60,20 +75,32 @@ def main(argv=None):
     ap.add_argument("--train-n", type=int, default=12000)
     ap.add_argument("--val-n", type=int, default=1500)
     ap.add_argument("--k", type=int, default=K_TRAIN)
-    ap.add_argument("--out", type=str, default=os.path.join(CKPT_DIR, "step1.pt"))
+    ap.add_argument("--scale", choices=sorted(SCALES), default="step2",
+                    help="dimensione del modello (SPEC §3.1): piccolo ~0.9M, step2 ~7.3M")
+    ap.add_argument("--tokenizer", choices=["caratteri", "bpe"], default="caratteri")
+    ap.add_argument("--bpe-path", type=str, default=BPE_PATH)
+    ap.add_argument("--qat", action="store_true",
+                    help="quantization-aware training (fake-quant INT8 dei pesi Linear, STE)")
+    ap.add_argument("--out", type=str, default=None,
+                    help="default: checkpoints/step1.pt (scale piccolo) o checkpoints/step2.pt")
     args = ap.parse_args(argv)
+    if args.out is None:
+        args.out = os.path.join(CKPT_DIR, "step1.pt" if args.scale == "piccolo" else "step2.pt")
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    vocab = Vocab()
+    vocab = build_tokenizer(args)
     train_data, val_data = build_datasets(args)
     print(f"train={len(train_data)} val={len(val_data)} vocab={len(vocab)} device={device}")
 
-    model = FSMLLM(len(vocab)).to(device)
+    model = FSMLLM(len(vocab), get_config(args.scale)).to(device)
+    if args.qat:
+        apply_qat_(model)
+        print("QAT attivo: pesi Linear simulati in INT8 (STE)")
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"parametri: {n_params:,}")
+    print(f"scale={args.scale} tokenizer={args.tokenizer} qat={args.qat} | parametri: {n_params:,}")
 
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(args.epochs, 1))

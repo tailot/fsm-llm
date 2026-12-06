@@ -1,5 +1,7 @@
 """Invarianti del generatore dati e del collate (SPEC §4)."""
 
+import re
+
 import torch
 
 from fsm_llm import data
@@ -28,7 +30,8 @@ def test_determinismo_del_generatore():
 
 def test_domini_bilanciati():
     dataset = data.generate_dataset(200, seed=6)
-    assert sum(ex["domain"] == 0 for ex in dataset) == 100
+    for d in range(len(data.DOMAINS)):
+        assert sum(ex["domain"] == d for ex in dataset) == 200 // len(data.DOMAINS)
 
 
 def test_budget_passi_entro_k_train():
@@ -39,14 +42,24 @@ def test_budget_passi_entro_k_train():
 
 
 def test_risposte_valide():
-    dataset = data.generate_dataset(500, seed=8)
+    dataset = data.generate_dataset(800, seed=8)
     for ex in dataset:
-        if ex["domain"] == 0:
+        d = ex["domain"]
+        if d in (0, 1):  # logica e logica profonda: valore di verità
             assert ex["answer"] in ("0", "1")
-        else:
+        elif d == 2:
             # il resto mod m deve stare in [0, m)
             m = int(ex["input"].rsplit("%", 1)[1].strip())
             assert 0 <= int(ex["answer"]) < m
+        else:
+            # aritmetica con riporto: ricalcola l'espressione (solo cifre, + e -)
+            tokens = re.findall(r"\d+|[-+]", ex["input"])
+            value = int(tokens[0])
+            i = 1
+            while i < len(tokens):
+                value = value + int(tokens[i + 1]) if tokens[i] == "+" else value - int(tokens[i + 1])
+                i += 2
+            assert int(ex["answer"]) == value and value >= 0
 
 
 def test_collate_shapes_e_target():

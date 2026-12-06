@@ -27,6 +27,6 @@ def test_caratteri_dei_dati_sempre_coperti():
     v = Vocab()
     rng = random.Random(0)
     for i in range(1000):
-        ex = data.make_example(rng, i % 2)
+        ex = data.make_example(rng, i % len(data.DOMAINS))
         assert v.unk not in v.encode(ex["input"]), ex["input"]
         assert v.unk not in [v.tok2id[c] for c in ex["answer"]], ex["answer"]

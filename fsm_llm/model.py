@@ -2,13 +2,19 @@
 
 Componenti:
   * ``InputEncoder``   — E(X): GRU bidirezionale a 2 layer + attention pooling a testa singola
-  * ``DomainRouter``   — R_domain: routing top-k sugli adapter di dominio
+  * ``DomainRouter``   — R_domain: routing top-k sugli adapter di dominio (supervisionato con CE)
   * ``DomainAdapters`` — phi_d: adapter in stile LoRA rank-4 su R_contesto (innestabili a caldo)
   * ``TransitionCore`` — f_theta: pesi condivisi tra i passi t = 1..K (weight tying temporale)
   * ``FSMLLM``         — ciclo di transizione multipasso + decodificatore leggero g_psi
+
+Configurazioni (``ModelConfig``, in testa al file come da convenzione):
+  * ``piccolo`` — prototipo Step 1 (~0.9M parametri, training rapido anche su CPU);
+  * ``step2``   — target SPEC §3.1 (~7.3M parametri con vocabolario BPE 256).
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -17,28 +23,56 @@ import torch.nn.functional as F
 from .state import coherence_project, fake_quantize_int8
 from .vocab import EOS_ID, PAD_ID
 
-# Dimensioni del prototipo: volutamente più piccole del target SPEC §3.1
-# (~7.5M parametri per il modello completo; qui ~1M per addestramento rapido su CPU).
-D_MODEL = 128
-D_STATE = 64
-N_HEADS = 4
-D_FF = 256
-N_CORE_LAYERS = 2
-N_DEC_LAYERS = 2
-N_PHASES = 6
-N_DOMAINS = 2
-ADAPTER_RANK = 4
-MAX_DEC_POS = 8
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """Dimensioni del modello (SPEC §3.1). Le costanti di architettura stanno qui."""
+
+    d_model: int
+    d_state: int
+    n_heads: int
+    d_ff: int
+    n_core_layers: int
+    n_dec_layers: int
+    n_phases: int = 6
+    n_domains: int = 4
+    adapter_rank: int = 4
+    max_dec_pos: int = 8
+    route_weight: float = 1.0  # peso della supervisione diretta del router (SPEC §2.1)
+
+    @staticmethod
+    def piccolo() -> "ModelConfig":
+        """Prototipo Step 1: ~0.9M parametri (33 token di vocabolario)."""
+        return ModelConfig(d_model=128, d_state=64, n_heads=4, d_ff=256,
+                           n_core_layers=2, n_dec_layers=2)
+
+    @staticmethod
+    def step2() -> "ModelConfig":
+        """Target Step 2 / SPEC §3.1: ~7.3M parametri con vocabolario BPE 256."""
+        return ModelConfig(d_model=384, d_state=128, n_heads=6, d_ff=768,
+                           n_core_layers=2, n_dec_layers=2)
+
+
+SCALES = {"piccolo": ModelConfig.piccolo, "step2": ModelConfig.step2}
+
+
+def get_config(name: str) -> ModelConfig:
+    """Costruisce la configurazione per nome (usata da train/distill/evaluate dagli args del ckpt)."""
+    try:
+        return SCALES[name]()
+    except KeyError:
+        raise ValueError(f"scale sconosciuta '{name}' (disponibili: {sorted(SCALES)})") from None
 
 
 class InputEncoder(nn.Module):
     """E(X): 2 layer GRU bidirezionale + pooling ad attention a testa singola (SPEC §2.2)."""
 
-    def __init__(self, vocab_size: int) -> None:
+    def __init__(self, vocab_size: int, cfg: ModelConfig) -> None:
         super().__init__()
-        self.emb = nn.Embedding(vocab_size, D_MODEL, padding_idx=PAD_ID)
-        self.gru = nn.GRU(D_MODEL, D_MODEL // 2, num_layers=2, batch_first=True, bidirectional=True)
-        self.pool_q = nn.Parameter(torch.zeros(D_MODEL))
+        self.cfg = cfg
+        self.emb = nn.Embedding(vocab_size, cfg.d_model, padding_idx=PAD_ID)
+        self.gru = nn.GRU(cfg.d_model, cfg.d_model // 2, num_layers=2, batch_first=True, bidirectional=True)
+        self.pool_q = nn.Parameter(torch.zeros(cfg.d_model))
 
     def forward(self, ids: torch.Tensor, mask: torch.Tensor):
         lengths = mask.sum(1).cpu()
@@ -48,7 +82,7 @@ class InputEncoder(nn.Module):
         )
         out, _ = self.gru(packed)
         out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True, total_length=ids.size(1))
-        scores = (out @ self.pool_q) / (D_MODEL ** 0.5)
+        scores = (out @ self.pool_q) / (self.cfg.d_model ** 0.5)
         scores = scores.masked_fill(~mask, float("-inf"))
         alpha = scores.softmax(dim=-1)
         e = (out * alpha.unsqueeze(-1)).sum(1)
@@ -56,12 +90,19 @@ class InputEncoder(nn.Module):
 
 
 class DomainRouter(nn.Module):
-    """R_domain: distribuzione sparsa (top-k) sugli adapter di dominio (SPEC §2.1)."""
+    """R_domain: distribuzione sparsa (top-k) sugli adapter di dominio (SPEC §2.1).
 
-    def __init__(self) -> None:
+    È supervisionato direttamente con cross-entropy sul dominio dell'esempio
+    (il marcatore in testa all'input rende il task apprendibile): senza
+    supervisione diretta il router non si addestrava (routing ~0.37 su 2 domini,
+    vedi README — Binario 1).
+    """
+
+    def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
+        self.cfg = cfg
         self.net = nn.Sequential(
-            nn.Linear(D_MODEL, D_MODEL), nn.GELU(), nn.Linear(D_MODEL, N_DOMAINS)
+            nn.Linear(cfg.d_model, cfg.d_model), nn.GELU(), nn.Linear(cfg.d_model, cfg.n_domains)
         )
 
     def forward(self, e: torch.Tensor) -> torch.Tensor:
@@ -75,40 +116,44 @@ class DomainAdapters(nn.Module):
     essere innestati a caldo senza alterare il nucleo centrale (SPEC §1, punto 3).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
-        self.A = nn.Parameter(torch.randn(N_DOMAINS, ADAPTER_RANK, D_STATE) / ADAPTER_RANK)
-        self.B = nn.Parameter(torch.zeros(N_DOMAINS, D_STATE, ADAPTER_RANK))
+        self.cfg = cfg
+        r, d_s, n_d = cfg.adapter_rank, cfg.d_state, cfg.n_domains
+        self.A = nn.Parameter(torch.randn(n_d, r, d_s) / r)
+        self.B = nn.Parameter(torch.zeros(n_d, d_s, r))
 
     def forward(self, ctx: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         out = ctx
-        for d in range(N_DOMAINS):
+        for d in range(self.cfg.n_domains):
             delta = (ctx @ self.A[d].T) @ self.B[d].T
             out = out + weights[:, d : d + 1] * delta
         return out
 
 
 class TransitionCore(nn.Module):
-    """f_theta: 2 layer Transformer con pesi condivisi tra i passi t = 1..K.
+    """f_theta: layer Transformer con pesi condivisi tra i passi t = 1..K.
 
     Lo weight tying temporale (SPEC §3.1) consente K passi di profondità logica
-    con soli 2 layer fisici.
+    con pochi layer fisici.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
-        self.e_in = nn.Linear(D_MODEL, D_MODEL)
-        self.ctx_in = nn.Linear(D_STATE, D_MODEL)
-        self.phase_emb = nn.Embedding(N_PHASES, D_MODEL)
-        self.conf_in = nn.Linear(1, D_MODEL)
+        self.cfg = cfg
+        d, d_s = cfg.d_model, cfg.d_state
+        self.e_in = nn.Linear(d, d)
+        self.ctx_in = nn.Linear(d_s, d)
+        self.phase_emb = nn.Embedding(cfg.n_phases, d)
+        self.conf_in = nn.Linear(1, d)
         layer = nn.TransformerEncoderLayer(
-            D_MODEL, N_HEADS, D_FF, dropout=0.0,
+            d, cfg.n_heads, cfg.d_ff, dropout=0.0,
             batch_first=True, norm_first=True, activation="gelu",
         )
-        self.layers = nn.TransformerEncoder(layer, N_CORE_LAYERS, enable_nested_tensor=False)
-        self.ctx_head = nn.Linear(D_MODEL, D_STATE)
-        self.phase_head = nn.Linear(D_MODEL, N_PHASES)
-        self.conf_head = nn.Linear(D_MODEL, 1)
+        self.layers = nn.TransformerEncoder(layer, cfg.n_core_layers, enable_nested_tensor=False)
+        self.ctx_head = nn.Linear(d, d_s)
+        self.phase_head = nn.Linear(d, cfg.n_phases)
+        self.conf_head = nn.Linear(d, 1)
         # Norma targets per il controllo di coerenza (aggiornata in running durante il training)
         self.register_buffer("target_norm", torch.tensor(8.0))
 
@@ -125,20 +170,22 @@ class TransitionCore(nn.Module):
 
 
 class FSMLLM(nn.Module):
-    def __init__(self, vocab_size: int) -> None:
+    def __init__(self, vocab_size: int, cfg: ModelConfig | None = None) -> None:
         super().__init__()
-        self.encoder = InputEncoder(vocab_size)
-        self.router = DomainRouter()
-        self.adapters = DomainAdapters()
-        self.core = TransitionCore()
-        self.dec_pos = nn.Embedding(MAX_DEC_POS, D_MODEL)
+        self.cfg = cfg or ModelConfig.piccolo()
+        cfg = self.cfg
+        self.encoder = InputEncoder(vocab_size, cfg)
+        self.router = DomainRouter(cfg)
+        self.adapters = DomainAdapters(cfg)
+        self.core = TransitionCore(cfg)
+        self.dec_pos = nn.Embedding(cfg.max_dec_pos, cfg.d_model)
         dec_layer = nn.TransformerDecoderLayer(
-            D_MODEL, N_HEADS, D_FF, dropout=0.0,
+            cfg.d_model, cfg.n_heads, cfg.d_ff, dropout=0.0,
             batch_first=True, norm_first=True, activation="gelu",
         )
-        self.decoder = nn.TransformerDecoder(dec_layer, N_DEC_LAYERS)
-        self.prefix = nn.Linear(D_STATE + D_MODEL + 1, D_MODEL)
-        self.out_head = nn.Linear(D_MODEL, vocab_size)
+        self.decoder = nn.TransformerDecoder(dec_layer, cfg.n_dec_layers)
+        self.prefix = nn.Linear(cfg.d_state + cfg.d_model + 1, cfg.d_model)
+        self.out_head = nn.Linear(cfg.d_model, vocab_size)
         self.out_head.weight = self.encoder.emb.weight  # tied weights (SPEC §3.1)
 
     # ------------------------------------------------------------------ encode / routing
@@ -148,10 +195,10 @@ class FSMLLM(nn.Module):
         dom_logits = self.router(e)
         return e, memory, dom_logits
 
-    @staticmethod
-    def topk_weights(dom_logits: torch.Tensor, k: int = 2):
+    def topk_weights(self, dom_logits: torch.Tensor, k: int = 2):
+        n_d = self.cfg.n_domains
         probs = dom_logits.softmax(dim=-1)
-        topv, topi = probs.topk(min(k, N_DOMAINS), dim=-1)
+        topv, topi = probs.topk(min(k, n_d), dim=-1)
         w = torch.zeros_like(probs).scatter_(1, topi, topv)
         return w / w.sum(dim=-1, keepdim=True).clamp_min(1e-8), probs
 
@@ -165,12 +212,13 @@ class FSMLLM(nn.Module):
         Ritorna le traiettorie dei registri: ctx (B,k,d_s), phase_logits (B,k,P), conf_logits (B,k).
         """
         batch = e.size(0)
-        ctx = torch.zeros(batch, D_STATE, device=e.device)            # S_0: scratchpad vuoto
+        d_s, n_p = self.cfg.d_state, self.cfg.n_phases
+        ctx = torch.zeros(batch, d_s, device=e.device)            # S_0: scratchpad vuoto
         phase_pred = torch.zeros(batch, dtype=torch.long, device=e.device)  # S_0: PARSE
         conf_pred = torch.zeros(batch, 1, device=e.device)            # S_0: confidenza 0.0
 
-        ctx_traj = torch.zeros(batch, k, D_STATE, device=e.device)
-        phase_traj = torch.zeros(batch, k, N_PHASES, device=e.device)
+        ctx_traj = torch.zeros(batch, k, d_s, device=e.device)
+        phase_traj = torch.zeros(batch, k, n_p, device=e.device)
         conf_traj = torch.zeros(batch, k, device=e.device)
 
         # Snapshot della norma target: il buffer viene aggiornato in-place a ogni passo,
@@ -188,8 +236,11 @@ class FSMLLM(nn.Module):
             with torch.no_grad():
                 phase_pred = o["phase_logits"].argmax(dim=-1)
                 conf_pred = o["conf_logits"]
-                mean_norm = ctx.detach().norm(dim=-1).mean()
-                self.core.target_norm.mul_(0.99).add_(0.01 * mean_norm)
+                if self.training:
+                    # EMA della norma media degli stati: solo in training, così la
+                    # valutazione/export è deterministica e non muta il checkpoint.
+                    mean_norm = ctx.detach().norm(dim=-1).mean()
+                    self.core.target_norm.mul_(0.99).add_(0.01 * mean_norm)
         return ctx_traj, phase_traj, conf_traj
 
     def _prefix_from(self, ctx_S, phase_S, conf_S) -> torch.Tensor:
@@ -201,7 +252,9 @@ class FSMLLM(nn.Module):
 
     def _make_prefix_from_traj(self, ctx_traj, phase_traj, conf_traj, s_len: torch.Tensor):
         ar = torch.arange(ctx_traj.size(0), device=ctx_traj.device)
-        idx = (s_len - 1).clamp_min(0)
+        # Clamp anche in alto: con k < S (es. verifica teacher-forcing con k=1) la
+        # traiettoria ha meno colonne di S e l'indice non può eccedere k-1.
+        idx = (s_len - 1).clamp(0, ctx_traj.size(1) - 1)
         return self._prefix_from(
             ctx_traj[ar, idx],
             phase_traj[ar, idx].argmax(dim=-1),
@@ -229,12 +282,13 @@ class FSMLLM(nn.Module):
 
     # ------------------------------------------------------------------ training step
 
-    def forward_train(self, batch: dict, return_logits: bool = False):
-        """Loss composita (SPEC §5.B semplificata): CE output + CE fase + BCE confidenza.
+    def forward_train(self, batch: dict, return_logits: bool = False, return_extras: bool = False):
+        """Loss composita (SPEC §5.B): CE output + CE fase + BCE confidenza + CE router.
 
-        Con ``return_logits=True`` restituisce anche i logits del decoder
-        (usati dalla distillazione per L_KL); la firma resta compatibile con i
-        chiamanti esistenti quando il flag è omesso.
+        Con ``return_logits=True`` restituisce anche i logits del decoder; con
+        ``return_extras=True`` restituisce un dizionario con logits e traiettorie
+        dei registri (usate dalla distillazione per L_KL e L_state). La firma resta
+        compatibile con i chiamanti esistenti quando i flag sono omessi.
         """
         e, memory, dom_logits = self.encode(batch["enc"], batch["mask"])
         weights, _ = self.topk_weights(dom_logits)
@@ -248,12 +302,27 @@ class FSMLLM(nn.Module):
             logits.reshape(-1, logits.size(-1)), batch["ans"].reshape(-1), ignore_index=PAD_ID
         )
         phase_ce = F.cross_entropy(
-            phase_traj.reshape(-1, N_PHASES), batch["phase_tgt"].reshape(-1)
+            phase_traj.reshape(-1, self.cfg.n_phases), batch["phase_tgt"].reshape(-1)
         )
         conf_bce = F.binary_cross_entropy_with_logits(conf_traj, batch["conf_tgt"])
+        # Supervisione diretta del router: R_domain deve riflettere il dominio dell'esempio.
+        # Senza questo termine il router non si addestrava (routing ~0.37, vedi README).
+        route_ce = F.cross_entropy(dom_logits, batch["domain"])
 
-        loss = ce_out + 1.0 * phase_ce + 0.5 * conf_bce
-        comps = {"ce": ce_out.item(), "phase": phase_ce.item(), "conf": conf_bce.item()}
+        loss = ce_out + 1.0 * phase_ce + 0.5 * conf_bce + self.cfg.route_weight * route_ce
+        comps = {
+            "ce": ce_out.item(),
+            "phase": phase_ce.item(),
+            "conf": conf_bce.item(),
+            "route": route_ce.item(),
+        }
+        if return_extras:
+            return loss, comps, {
+                "logits": logits,
+                "ctx_traj": ctx_traj,
+                "phase_traj": phase_traj,
+                "conf_traj": conf_traj,
+            }
         if return_logits:
             return loss, comps, logits
         return loss, comps
@@ -267,17 +336,19 @@ class FSMLLM(nn.Module):
         weights, probs = self.topk_weights(dom_logits)
         batch_size = e.size(0)
         mask = batch["mask"]
+        d_s = self.cfg.d_state
 
         # --- ciclo di transizione con early exit (SPEC §4)
         halted = torch.zeros(batch_size, dtype=torch.bool, device=e.device)
         t_used = torch.zeros(batch_size, dtype=torch.long, device=e.device)
-        ctx_fin = torch.zeros(batch_size, D_STATE, device=e.device)
         phase_fin = torch.zeros(batch_size, dtype=torch.long, device=e.device)
         conf_fin = torch.zeros(batch_size, device=e.device)
+        ctx_fin = torch.zeros(batch_size, d_s, device=e.device)
 
-        ctx = torch.zeros(batch_size, D_STATE, device=e.device)
+        ctx = torch.zeros(batch_size, d_s, device=e.device)
         phase_pred = torch.zeros(batch_size, dtype=torch.long, device=e.device)
         conf_pred = torch.zeros(batch_size, 1, device=e.device)
+        conf_now = conf_pred.squeeze(-1)
 
         for t in range(1, k + 1):
             o = self.core.step(ctx, phase_pred, conf_pred, e)

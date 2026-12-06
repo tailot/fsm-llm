@@ -1,4 +1,9 @@
-"""Valutazione Step 1 (SPEC §6): accuratezza vs step budget K, early exit, routing, per-dominio."""
+"""Valutazione (SPEC §6): accuratezza vs step budget K, early exit, routing, per-dominio.
+
+Scala e tokenizer di default sono letti dagli args del checkpoint (con override via
+CLI), quindi lo stesso comando valuta checkpoint Step 1 (piccolo/caratteri) e Step 2
+(step2/bpe). Le metriche per dominio usano i nomi in ``data.DOMAINS`` (4 domini v2).
+"""
 
 from __future__ import annotations
 
@@ -9,13 +14,14 @@ import time
 
 import torch
 
-from .data import collate, load_or_generate
-from .model import FSMLLM
+from .bpe import BPETokenizer
+from .data import DOMAINS, cache_path, collate, load_or_generate
+from .model import SCALES, FSMLLM, get_config
 from .vocab import Vocab
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(_ROOT, "data")
 CKPT_DIR = os.path.join(_ROOT, "checkpoints")
+BPE_PATH = os.path.join(_ROOT, "assets", "bpe256.json")
 
 
 def _to_device(batch: dict, device: str) -> dict:
@@ -23,33 +29,44 @@ def _to_device(batch: dict, device: str) -> dict:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="FSM-LLM — valutazione Step 1")
+    ap = argparse.ArgumentParser(description="FSM-LLM — valutazione")
     ap.add_argument("--ckpt", type=str, default=os.path.join(CKPT_DIR, "step1.pt"))
     ap.add_argument("--test-n", type=int, default=3000)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--tau", type=float, default=0.5)
     ap.add_argument("--ks", type=int, nargs="*", default=[1, 2, 4, 8, 16])
+    ap.add_argument("--scale", choices=sorted(SCALES), default=None, help="default: dal checkpoint")
+    ap.add_argument("--tokenizer", choices=["caratteri", "bpe"], default=None)
+    ap.add_argument("--bpe-path", type=str, default=None)
     ap.add_argument("--out", type=str, default=os.path.join(CKPT_DIR, "step1_results.json"))
     args = ap.parse_args(argv)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
-    vocab = Vocab()
-    model = FSMLLM(len(vocab)).to(device)
+    ck_args = ckpt.get("args") or {}
+    scale = args.scale or ck_args.get("scale", "piccolo")
+    tokenizer = args.tokenizer or ck_args.get("tokenizer", "caratteri")
+    bpe_path = args.bpe_path or ck_args.get("bpe_path", BPE_PATH)
+
+    if tokenizer == "bpe":
+        vocab = BPETokenizer.load(bpe_path)
+    else:
+        vocab = Vocab()
+    model = FSMLLM(len(vocab), get_config(scale)).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
-    test = load_or_generate(
-        args.test_n, args.seed + 2,
-        os.path.join(DATA_DIR, f"test_n{args.test_n}_s{args.seed + 2}.json"),
-    )
+    test = load_or_generate(args.test_n, args.seed + 2, cache_path("test", args.test_n, args.seed + 2))
+    n_d = len(DOMAINS)
     n_params = sum(p.numel() for p in model.parameters())
     results = {
         "checkpoint": args.ckpt,
         "epoch": ckpt.get("epoch"),
         "val_loss": ckpt.get("val_loss"),
         "params": n_params,
+        "scale": scale,
+        "tokenizer": tokenizer,
         "size_int8_MB": round(n_params / 1e6, 2),
         "tau": args.tau,
         "K": {},
@@ -57,15 +74,16 @@ def main(argv=None):
 
     for K in args.ks:
         correct = 0
-        per_dom = [0, 0]
-        dom_tot = [0, 0]
+        per_dom = [0] * n_d
+        dom_tot = [0] * n_d
         t_sum, early3, halted_cnt, route_ok = 0, 0, 0, 0
         t0 = time.time()
         with torch.no_grad():
             for i in range(0, len(test), args.batch):
                 examples = test[i : i + args.batch]
                 batch = _to_device(collate(examples, vocab, k=1), device)
-                out = model.generate(batch, k=K, tau=args.tau)
+                # max_new=6: risposte fino a 4 cifre (aritmetica con riporto) + EOS
+                out = model.generate(batch, k=K, tau=args.tau, max_new=6)
                 gen = torch.stack(out["gen"], dim=1)  # (B, max_new)
                 t_used = out["t_used"].tolist()
                 halted = out["halted"].tolist()
@@ -89,8 +107,10 @@ def main(argv=None):
         elapsed = time.time() - t0
         entry = {
             "accuracy": round(correct / n, 4),
-            "acc_logica": round(per_dom[0] / max(dom_tot[0], 1), 4),
-            "acc_aritmetica": round(per_dom[1] / max(dom_tot[1], 1), 4),
+            **{
+                f"acc_{DOMAINS[d]}": round(per_dom[d] / max(dom_tot[d], 1), 4)
+                for d in range(n_d)
+            },
             "avg_T": round(t_sum / n, 2),
             "halt_rate": round(halted_cnt / n, 4),
             "early_exit_T_le_3": round(early3 / n, 4),
@@ -98,9 +118,9 @@ def main(argv=None):
             "seconds": round(elapsed, 1),
         }
         results["K"][str(K)] = entry
+        dom_str = " / ".join(f"{DOMAINS[d]} {entry[f'acc_{DOMAINS[d]}']:.3f}" for d in range(n_d))
         print(
-            f"K={K:2d} | acc {entry['accuracy']:.3f} "
-            f"(logica {entry['acc_logica']:.3f} / aritmetica {entry['acc_aritmetica']:.3f}) | "
+            f"K={K:2d} | acc {entry['accuracy']:.3f} ({dom_str}) | "
             f"T medio {entry['avg_T']:.2f} | early(T<=3) {entry['early_exit_T_le_3']:.3f} | "
             f"routing {entry['routing_acc']:.3f} | halt {entry['halt_rate']:.3f} | {elapsed:.0f}s",
             flush=True,
