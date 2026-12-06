@@ -1,0 +1,18 @@
+# Dataset sintetici cache-ati (rigenerabili via fsm_llm/data.py; il nome file include n e seed)
+data/
+
+# Checkpoint e risultati (rigenerabili via run_step1.py; i numeri consolidati stanno nel README)
+checkpoints/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
